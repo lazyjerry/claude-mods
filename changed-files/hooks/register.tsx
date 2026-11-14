@@ -3,15 +3,21 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { ChangedFile, ChangedTurn } from '../types'
 import {
+  absolutePath,
   countLines,
   countPatch,
   diffSnapshots,
+  latestFiles,
   mergeFile,
+  openCommands,
   parseNumstat,
   parseZeroList,
   relativeTo,
   snippet,
+  splitPath,
   sumFiles,
+  toSlash,
+  isWindowsPath,
 } from './lib'
 import type { Counts, Snapshot } from './lib'
 
@@ -34,7 +40,7 @@ let root: string | undefined
 let gitRoot: string | null | undefined
 
 const projectRoot = async ($: Engine): Promise<string> => {
-  root ??= await $.session.root().catch(() => '')
+  root ??= toSlash(await $.session.root().catch(() => ''))
   return root
 }
 
@@ -63,7 +69,7 @@ const snapshot = async ($: Engine): Promise<Snapshot | undefined> => {
 /** Files a turn changed in the session's list, under the current turn (or an unnamed one). */
 const record = async ($: Engine, path: string, counts: Counts): Promise<void> => {
   if (counts.added === 0 && counts.deleted === 0) return
-  const file: ChangedFile = { path: relativeTo(await projectRoot($), path), ...counts }
+  const file: ChangedFile = { path: relativeTo(await projectRoot($), toSlash(path)), ...counts }
   const now = await read($, current)
   await update($, turns, list => {
     const last = list[list.length - 1]
@@ -106,6 +112,58 @@ const listText = async ($: Engine): Promise<string> => {
   ])
 
   return [head, ...rows].join('\n')
+}
+
+/** 點檔名：在編輯器打開該檔；檔案已刪除或指令失敗時用 toast 告知，不丟錯。 */
+const openInIde = ($: Engine, absPath: string): Promise<boolean> =>
+  $.mcp
+    .call('ide', 'openFile', {
+      filePath: absPath,
+      preview: false,
+      startText: '',
+      endText: '',
+      selectToEndOfLine: false,
+      makeFrontmost: true,
+    })
+    .then(
+      result => !result.isError,
+      () => false,
+    )
+
+// Orca 設的是 launcher 絕對路徑，WSL 與 Windows 打包版則設 PATH 上的名稱
+const isOrcaCli = (cli: string): boolean =>
+  cli.startsWith('/') || isWindowsPath(cli) || ['orca', 'orca-ide', 'orca-dev'].includes(cli)
+
+const openFile = async ($: Engine, path: string, surface: string): Promise<void> => {
+  const abs = absolutePath(await projectRoot($), path)
+  const exists = await $.fs.stat(abs).then(
+    () => true,
+    () => false,
+  )
+  if (!exists) {
+    $.ui.toast(`找不到檔案：${path}`)
+    return
+  }
+  const inVsCode = surface === 'vscode' || (await $.env.get('TERM_PROGRAM')) === 'vscode'
+  // 走 VS Code extension 的 ide MCP：只開在連著這個 session 的那個視窗；vscode:// 會丟給最後聚焦的視窗
+  if (inVsCode && (await openInIde($, abs))) return
+  // VS Code 優先判斷：從 Orca 終端機啟動的 VS Code 會繼承 ORCA_* 變數
+  const orcaCli = inVsCode ? undefined : await $.env.get('ORCA_CLI_COMMAND')
+  const isWindows = (await $.env.get('OS')) === 'Windows_NT'
+  const where = {
+    isWindows,
+    inVsCode,
+    orcaCli: orcaCli !== undefined && isOrcaCli(orcaCli) ? orcaCli : undefined,
+    programFiles: (isWindows ? await $.env.get('ProgramFiles') : undefined) ?? 'C:\\Program Files',
+  }
+  const cwd = await projectRoot($)
+  for (const { argv, env } of openCommands(abs, where)) {
+    const init = { timeoutMs: 10_000, ...(cwd === '' ? {} : { cwd }), ...(env === undefined ? {} : { env }) }
+    // 指令不存在（沒裝 Sublime 等）時 run 會 reject，當成失敗換下一個
+    const ran = await $.process.run(argv, init).catch(() => undefined)
+    if (ran?.exitCode === 0) return
+  }
+  $.ui.toast(`無法打開：${path}`)
 }
 
 export const register: Register = on => {
@@ -209,11 +267,11 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-    const list = await read($, turns)
+    const files = latestFiles(await read($, turns))
     const expanded = await read($, isExpanded)
-    const allFiles = list.flatMap(turn => turn.files)
-    const total = sumFiles(allFiles)
-    const paths = new Set(allFiles.map(file => file.path)).size
+    const total = sumFiles(files)
+    // Windows 沒有 HOME，家目錄在 USERPROFILE
+    const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
     const width = Math.max(20, e.props.bodyColumns)
 
     const toggle = () => {
@@ -224,10 +282,9 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" width={width}>
         <Box flexDirection="row" gap={1}>
-          <Text>
-            {paths} 檔 +{total.added} −{total.deleted}
-            {total.isApprox ? ' ~' : ''}
-          </Text>
+          <Text bold>{files.length} 檔</Text>
+          <Text bold color="green">{`+${total.added}`}</Text>
+          <Text bold color="red">{`−${total.deleted}`}</Text>
           <Button
             key="toggle"
             hotkey="x"
@@ -237,25 +294,24 @@ export const register: Register = on => {
             onPress={toggle}
           />
         </Box>
-        {expanded && list.length === 0 && <Text dimColor>這個 session 還沒有改到檔案。</Text>}
+        {expanded && files.length === 0 && <Text dimColor>這個 session 還沒有改到檔案。</Text>}
         {expanded &&
-          [...list].reverse().map((turn, i) => (
-            <Box flexDirection="column">
-              <Text dimColor wrap="truncate-end">
-                #{list.length - i} {turn.prompt}
-              </Text>
-              {turn.files.map(file => (
-                <Box flexDirection="row" gap={1}>
-                  <Text color="green">{`+${file.added}`.padStart(5)}</Text>
-                  <Text color="red">{`−${file.deleted}`.padStart(5)}</Text>
-                  <Text wrap="truncate-start">
-                    {file.path}
-                    {file.isApprox ? ' ~' : ''}
+          files.map(file => {
+            const { name, dir } = splitPath(file.path, home === undefined ? undefined : toSlash(home))
+            return (
+              <Box key={file.path} flexDirection="column">
+                <Button key={`open:${file.path}`} plain onPress={() => void openFile($, file.path, e.surface)}>
+                  <Text bold>{name}</Text> <Text color="green">{`+${file.added}`}</Text>{' '}
+                  <Text color="red">{`−${file.deleted}`}</Text>
+                </Button>
+                {dir !== '' && (
+                  <Text dimColor wrap="truncate-start">
+                    {`  ${dir}`}
                   </Text>
-                </Box>
-              ))}
-            </Box>
-          ))}
+                )}
+              </Box>
+            )
+          })}
       </Box>
     )
   })

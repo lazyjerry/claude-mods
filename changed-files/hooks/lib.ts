@@ -63,10 +63,22 @@ export const diffSnapshots = (
   return { changed, created }
 }
 
-/** The path as shown: relative to `root` when inside it. */
+/** `C:\…`, `C:/…` or `\\server\share`: a Windows absolute path. */
+export const isWindowsPath = (path: string): boolean => /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
+
+/**
+ * A Windows path with `/` throughout, others as given: Edit hands over
+ * `C:\repo\a.ts` and git `C:/repo/a.ts`, which must be one row.
+ */
+export const toSlash = (path: string): string => (isWindowsPath(path) ? path.replaceAll('\\', '/') : path)
+
+/** The path as shown: relative to `root` when inside it. Both in `toSlash` form. */
 export const relativeTo = (root: string, path: string): string => {
   const base = root.endsWith('/') ? root : `${root}/`
-  return path.startsWith(base) ? path.slice(base.length) : path
+  const head = path.slice(0, base.length)
+  // Windows 路徑不分大小寫：Edit 給的 c:/ 與 git 給的 C:/ 是同一處
+  const isInside = isWindowsPath(base) ? head.toLowerCase() === base.toLowerCase() : head === base
+  return isInside ? path.slice(base.length) : path
 }
 
 /** The first line of a prompt, cut to `max` characters. */
@@ -99,3 +111,73 @@ export const sumFiles = (files: readonly ChangedFile[]): Counts =>
     }),
     { added: 0, deleted: 0, isApprox: false },
   )
+
+/**
+ * Every turn's files as one list, one row per path summed across turns, the
+ * path changed last first: the pane shows what changed, not when.
+ */
+export const latestFiles = (turns: readonly { files: readonly ChangedFile[] }[]): ChangedFile[] => {
+  const byPath = new Map<string, ChangedFile>()
+  for (const turn of turns) {
+    for (const file of turn.files) {
+      const was = byPath.get(file.path)
+      byPath.delete(file.path)
+      byPath.set(file.path, was === undefined ? file : mergeFile([was], file)[0]!)
+    }
+  }
+  return [...byPath.values()].reverse()
+}
+
+/** A shown path split into its file name and its folder, the home folder as `~`. */
+export const splitPath = (path: string, home: string | undefined): { name: string; dir: string } => {
+  const shown = home !== undefined && home !== '' && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path
+  const cut = shown.lastIndexOf('/')
+  return cut < 0 ? { name: shown, dir: '' } : { name: shown.slice(cut + 1), dir: shown.slice(0, cut) }
+}
+
+/** A shown path back to absolute: paths inside the project are stored relative to it. */
+export const absolutePath = (root: string, path: string): string =>
+  path.startsWith('/') || isWindowsPath(path) || root === '' ? path : `${root.replace(/\/$/, '')}/${path}`
+
+export type OpenCommand = { argv: string[]; env?: Record<string, string> }
+export type OpenPlace = {
+  isWindows: boolean
+  inVsCode: boolean
+  orcaCli: string | undefined
+  /** `%ProgramFiles%`, where Sublime Text installs on Windows. */
+  programFiles: string
+}
+
+// 記事本開著就不結束，process.run 會等到逾時把它殺掉；經 Start-Process 讓它脫離。
+// 路徑走環境變數，不拼進指令字串，檔名裡的引號、$ 就不會被 PowerShell 解讀
+const NOTEPAD = `Start-Process -FilePath notepad.exe -ArgumentList ('"' + $env:CHANGED_FILES_OPEN + '"')`
+
+/**
+ * The commands that show the file in an editor, tried in order until one
+ * exits 0. Inside VS Code (its panel or its terminal) the vscode:// URL; inside
+ * Orca its own `file open`, which takes only files in the current worktree;
+ * then Sublime Text, then the system text editor (`open -t` on macOS, Notepad
+ * on Windows). None of them runs a script.
+ */
+export const openCommands = (absPath: string, where: OpenPlace): OpenCommand[] => {
+  const url = `vscode://file${absPath.startsWith('/') ? '' : '/'}${encodeURI(absPath)}`
+  const native = where.isWindows ? absPath.replaceAll('/', '\\') : absPath
+  const orca = where.orcaCli === undefined ? [] : [{ argv: [where.orcaCli, 'file', 'open', native, '--focus'] }]
+  if (!where.isWindows) {
+    return [
+      ...(where.inVsCode ? [{ argv: ['open', url] }] : []),
+      ...orca,
+      { argv: ['open', '-a', 'Sublime Text', absPath] },
+      { argv: ['open', '-t', absPath] },
+    ]
+  }
+  return [
+    ...(where.inVsCode ? [{ argv: ['rundll32.exe', 'url.dll,FileProtocolHandler', url] }] : []),
+    ...orca,
+    ...['Sublime Text', 'Sublime Text 3'].map(dir => ({ argv: [`${where.programFiles}\\${dir}\\subl.exe`, native] })),
+    {
+      argv: ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', NOTEPAD],
+      env: { CHANGED_FILES_OPEN: native },
+    },
+  ]
+}
