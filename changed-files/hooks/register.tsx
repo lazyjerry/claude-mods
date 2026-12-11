@@ -12,6 +12,8 @@ import {
   openCommands,
   parseNumstat,
   parseZeroList,
+  pickPromptRow,
+  promptLine,
   relativeTo,
   snippet,
   splitPath,
@@ -26,11 +28,18 @@ const TITLE = '變更檔案'
 const KEEP_TURNS = 30
 const PROMPT_CHARS = 48
 const MAX_ROWS = 16
+// 「最後提示 」的寬度：四個全形字加一個空白
+const PROMPT_LABEL_COLUMNS = 9
 
 const turns = atom({ plugin: 'changed-files', key: 'turns' } as const, [])
 const current = atom({ plugin: 'changed-files', key: 'current' } as const, null)
 const isExpanded = atom({ plugin: 'changed-files', key: 'isExpanded' } as const, true)
 const hasAutoOpened = atom({ plugin: 'changed-files', key: 'hasAutoOpened' } as const, false)
+const lastPrompt = atom({ plugin: 'changed-files', key: 'lastPrompt' } as const, null)
+
+// 使用者自己送出的 prompt；task 通知、其他 session、plugin 送的訊息不算
+const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge', 'sdk']
+const KEEP_ROWS = 200
 
 type Engine = EngineInterface
 
@@ -38,6 +47,8 @@ type Engine = EngineInterface
 let root: string | undefined
 // undefined: not checked yet; null: the session's cwd is not inside a git repo
 let gitRoot: string | null | undefined
+// transcript 上使用者 prompt 列的 requestId → 文字，依第一次畫出的順序；點最後 prompt 時拿來捲動
+const promptRows = new Map<string, string>()
 
 const projectRoot = async ($: Engine): Promise<string> => {
   root ??= toSlash(await $.session.root().catch(() => ''))
@@ -166,6 +177,19 @@ const openFile = async ($: Engine, path: string, surface: string): Promise<void>
   $.ui.toast(`無法打開：${path}`)
 }
 
+/** 點最後 prompt：捲到 transcript 裡那一列。找不到列或 surface 拒絕時用 toast 告知。 */
+const scrollToPrompt = async ($: Engine, text: string): Promise<void> => {
+  const requestId = pickPromptRow(promptRows, text)
+  if (requestId === undefined) {
+    $.ui.toast('找不到這則 prompt 在對話中的位置')
+    return
+  }
+  const moved = await $.ui.scroll({ to: { requestId }, block: 'start' }).catch((error: unknown) => ({
+    deny: error instanceof Error ? error.message : String(error),
+  }))
+  if (moved.deny !== undefined) $.ui.toast(`無法捲動到這則 prompt：${moved.deny}`)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     root = undefined
@@ -182,6 +206,26 @@ export const register: Register = on => {
     await $.ui.open({ id: PANE, title: TITLE, focus: true, rows: MAX_ROWS })
 
     return { text: `變更檔案面板已打開。\n${await listText($)}` }
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    const ran = await next(e)
+    const isPerson = e.origin === undefined || PERSON_ORIGINS.includes(e.origin.kind)
+    if (ran.drop === undefined && e.command === undefined && e.isMeta === undefined && isPerson && e.text.trim() !== '') {
+      await update($, lastPrompt, () => e.text)
+    }
+
+    return ran
+  })
+
+  // 只記下使用者 prompt 列的 requestId，畫面照引擎原樣
+  on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
+    if (PERSON_ORIGINS.includes(e.props.origin.kind) && !promptRows.has(e.requestId)) {
+      promptRows.set(e.requestId, e.props.text)
+      if (promptRows.size > KEEP_ROWS) promptRows.delete(promptRows.keys().next().value!)
+    }
+
+    return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
@@ -269,6 +313,7 @@ export const register: Register = on => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const files = latestFiles(await read($, turns))
     const expanded = await read($, isExpanded)
+    const prompt = await read($, lastPrompt)
     const total = sumFiles(files)
     // Windows 沒有 HOME，家目錄在 USERPROFILE
     const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
@@ -312,6 +357,11 @@ export const register: Register = on => {
               </Box>
             )
           })}
+        {expanded && prompt !== null && (
+          <Button key="last-prompt" plain onPress={() => void scrollToPrompt($, prompt)}>
+            <Text dimColor>最後提示</Text> {promptLine(prompt, width - PROMPT_LABEL_COLUMNS)}
+          </Button>
+        )}
       </Box>
     )
   })

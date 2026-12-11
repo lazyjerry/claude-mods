@@ -10,6 +10,8 @@ import {
   latestFiles,
   openCommands,
   parseNumstat,
+  pickPromptRow,
+  promptLine,
   relativeTo,
   snippet,
   splitPath,
@@ -80,6 +82,27 @@ test('splitPath shows the home folder as ~ and keeps a bare name whole', () => {
   expect(splitPath('/Users/me/x/y.md', '/Users/me')).toEqual({ name: 'y.md', dir: '~/x' })
   expect(splitPath('hooks/lib.ts', '/Users/me')).toEqual({ name: 'lib.ts', dir: 'hooks' })
   expect(splitPath('a.ts', undefined)).toEqual({ name: 'a.ts', dir: '' })
+})
+
+test('promptLine keeps one line, marks more lines with ... and cuts by display width', () => {
+  expect(promptLine('請更新功能', 40)).toBe('請更新功能')
+  expect(promptLine('\n  請更新功能：\n將最後一次的 prompt 列在底下\n', 40)).toBe('請更新功能： ...')
+  // 全形字算兩格：7 格放得下「請更新」加「…」，6 格只剩「請更」
+  expect(promptLine('請更新功能', 7)).toBe('請更新…')
+  expect(promptLine('請更新功能', 6)).toBe('請更…')
+  expect(promptLine('abcdefghij\nmore', 10)).toBe('abcde… ...')
+})
+
+test('pickPromptRow takes the newest row showing the prompt, else the newest row', () => {
+  const rows = [
+    ['row-1', 'a'],
+    ['row-2', 'b'],
+    ['row-3', 'a'],
+  ] as const
+  expect(pickPromptRow(rows, 'b')).toBe('row-2')
+  expect(pickPromptRow(rows, 'a')).toBe('row-3')
+  expect(pickPromptRow(rows, 'rewritten')).toBe('row-3')
+  expect(pickPromptRow([], 'a')).toBeUndefined()
 })
 
 const MAC = { isWindows: false, inVsCode: false, orcaCli: undefined, programFiles: '' }
@@ -320,4 +343,66 @@ test('the AbovePrompt band is left to the engine after a change', async ($, on) 
     expect(await ui.find({ type: 'Text', text: /a\.ts$/ })).toBeUndefined()
     await ui.unmount()
   }
+})
+
+const USER_ROW = (requestId: string, text: string, kind: 'composer' | 'task-notification') =>
+  ({
+    plugin: 'changed-files',
+    surface: 'terminal',
+    component: 'UserMessage',
+    requestId,
+    props: { text, origin: { kind }, isExpanded: false },
+  }) as const
+
+// 測試工具不會把捲到 transcript 列的 $.ui.scroll 交給測試的 hook，一律回「no implementation」；
+// 所以用 toast 分辨：找到列就去捲（被拒），沒畫過任何 prompt 列就是「找不到」
+const lastPromptPane = async (
+  $: Parameters<TestBody>[0],
+  on: Parameters<TestBody>[1],
+  rows: ReturnType<typeof USER_ROW>[],
+): Promise<string[]> => {
+  const toasts: string[] = []
+  on('tool.call', { tool: 'Edit' }, () => ({ result: EDIT_RESULT }))
+  on('session.root', () => ({ value: '/repo' }))
+  on('env.get', (_$, e) => ({ value: e.name === 'HOME' ? '/Users/me' : undefined }))
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', (_$, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+
+  const text = '請更新功能：\n將最後一次的 prompt 列在底下'
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+  for (const row of rows) {
+    const drawn = await $.ui.mount(row)
+    await drawn.unmount()
+  }
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts', old_string: 'x', new_string: 'y\nz' })
+
+  for (const surface of ['terminal', 'vscode'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: '最後提示' })).toBeDefined()
+    expect(await ui.find({ key: 'last-prompt' })).toBeDefined()
+    await ui.unmount()
+  }
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'toggle' })
+  expect(await ui.find({ key: 'last-prompt' })).toBeUndefined()
+  await ui.press({ key: 'toggle' })
+  await ui.press({ key: 'last-prompt' })
+  await ui.unmount()
+  return toasts
+}
+
+test('the pane ends with the last prompt, and pressing it scrolls to the prompt row', async ($, on) => {
+  const toasts = await lastPromptPane($, on, [USER_ROW('row-1', '請更新功能：\n將最後一次的 prompt 列在底下', 'composer')])
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toStartWith('無法捲動到這則 prompt：')
+})
+
+test('pressing the last prompt says so when no prompt row was drawn', async ($, on) => {
+  const toasts = await lastPromptPane($, on, [USER_ROW('row-2', '背景任務完成', 'task-notification')])
+  expect(toasts).toEqual(['找不到這則 prompt 在對話中的位置'])
 })

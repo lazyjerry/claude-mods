@@ -181,3 +181,58 @@ export const openCommands = (absPath: string, where: OpenPlace): OpenCommand[] =
     },
   ]
 }
+
+/** Display width of one character: CJK and fullwidth forms take two columns. */
+const charWidth = (char: string): number => {
+  const code = char.codePointAt(0) ?? 0
+  const isWide =
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe4f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x1f300 && code <= 0x1faff) ||
+    (code >= 0x20000 && code <= 0x3fffd)
+  return isWide ? 2 : 1
+}
+
+const MORE_LINES = ' ...'
+
+/**
+ * A prompt as one line within `maxColumns`: its first non-empty line, ` ...`
+ * after it when more lines follow, cut with `…` when too wide (the ` ...`
+ * kept, so a cut long line still says there is more).
+ */
+export const promptLine = (text: string, maxColumns: number): string => {
+  const lines = text.split('\n').map(line => line.trim()).filter(line => line !== '')
+  const first = lines[0] ?? ''
+  const tail = lines.length > 1 ? MORE_LINES : ''
+  const room = Math.max(1, maxColumns - tail.length)
+  const chars = [...first]
+  let width = 0
+  let cut = chars.length
+  for (const [index, char] of chars.entries()) {
+    width += charWidth(char)
+    if (width > room) {
+      cut = index
+      break
+    }
+  }
+  if (cut === chars.length) return `${first}${tail}`
+  // 留一格給「…」
+  let kept = chars.slice(0, cut)
+  while (kept.length > 0 && kept.reduce((sum, char) => sum + charWidth(char), 0) + 1 > room) kept = kept.slice(0, -1)
+  return `${kept.join('')}…${tail}`
+}
+
+/**
+ * The transcript row to scroll to for a prompt, from the prompt rows in the
+ * order first drawn: the newest whose text is the prompt's, else the newest
+ * (a hook may have rewritten what the row shows).
+ */
+export const pickPromptRow = (rows: Iterable<readonly [string, string]>, text: string): string | undefined => {
+  const newestFirst = [...rows].reverse()
+  return (newestFirst.find(([, shown]) => shown === text) ?? newestFirst[0])?.[0]
+}

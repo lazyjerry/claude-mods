@@ -22,6 +22,8 @@ declare module 'claude-code' {
       isExpanded: boolean
       /** True once the pane auto-opened for this session's first change. */
       hasAutoOpened: boolean
+      /** The person's last prompt as submitted, shown one line at the pane's foot; null before the first. */
+      lastPrompt: string | null
     }
   }
 }

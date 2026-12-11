@@ -26,6 +26,8 @@ Claude Code mod（以 plugin 形式載入的 hook 模組）收藏。每個子資
 
 Windows 上路徑一律以 `/` 顯示（Edit 給的 `C:\repo\a.ts` 與 git 給的 `C:/repo/a.ts` 合併成同一列），家目錄取 `USERPROFILE`。Windows 的開檔流程只有單元測試，尚未在實機驗證。
 
+面板最底下一列是「最後提示」：使用者最後一次送出的 prompt，只顯示第一行，後面還有其他行時接「 ...」，太長就依面板寬度截斷。點這一列會把對話捲到那則 prompt。只算使用者自己送出的 prompt（輸入框、Remote Control、SDK），背景任務通知、其他 session 或 plugin 送來的訊息、slash command 都不算。捲動靠的是 prompt 那一列畫出時記下的 id，mod 重新載入前已經畫好的列不會再記，這時會捲到之後最後畫出的 prompt 列，或以 toast 告知找不到；VS Code 是否支援捲動到對話列尚未實機驗證，不支援時同樣以 toast 告知原因。
+
 輪次與提示文字仍保留在 `/changed-files` 的文字輸出裡。
 
 ### 各環境的顯示結果
